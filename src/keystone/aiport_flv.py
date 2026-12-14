@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hmac
+import json
 import logging
 import os
 import re
@@ -561,6 +562,67 @@ def _update_gop_cache(
 
 
 _STREAM_NAME_PLACEHOLDER = "__KEYSTONE_STREAM__"
+# EXPERIMENTAL (seeARMS/keystone#369): opt-in relay timestamp handling for cameras whose
+# RTSP timestamps arrive in bursts (Tapo C120). Unset = stock behaviour. Set
+# KEYSTONE_RELAY_EXPERIMENT to inline JSON or to the path of a JSON file, e.g.
+# {"video_wallclock": true, "video_smooth": true, "audio_sample_ts": true, "clock_sync_interval": 0}
+# Read on every relay (re)start. Applies to all paired cameras; copy relays only.
+_EXPERIMENT_ENV = "KEYSTONE_RELAY_EXPERIMENT"
+
+
+class _VideoTsSmoother:
+    """Even out bursty arrival timestamps while following the camera's real frame rate.
+
+    Tapo cameras drop from 20 to ~15 fps (9.5 in full dark) in low light, so a fixed
+    rate drifts; raw arrival times are bursty (0-400 ms gaps). Each frame is stamped
+    one estimated interval after the previous one, nudged slowly toward its arrival.
+    """
+
+    def __init__(self, window: int = 40, gain: float = 0.05) -> None:
+        self._arrivals: deque[int] = deque(maxlen=window + 1)
+        self._gain = gain
+        self._out: float | None = None
+
+    def __call__(self, ts_ms: int) -> int:
+        self._arrivals.append(ts_ms)
+        if self._out is None:
+            self._out = float(ts_ms)
+            return ts_ms
+        a = self._arrivals
+        interval = (a[-1] - a[0]) / (len(a) - 1) if len(a) >= 10 else 50.0
+        # 20 ms .. 1 s covers 50 fps down to 1 fps (low-light or low-rate cameras).
+        interval = min(max(interval, 20.0), 1000.0)
+        predicted = self._out + interval
+        err = ts_ms - predicted
+        limit = interval * 0.25
+        correction = min(max(err * self._gain, -limit), limit)
+        # Re-anchor after a real outage instead of crawling back over many seconds.
+        if abs(err) > 3000:
+            self._out = float(ts_ms)
+        else:
+            self._out = predicted + correction
+        return int(round(self._out))
+
+
+def _load_experiment() -> dict:
+    raw = os.environ.get(_EXPERIMENT_ENV, "").strip()
+    if not raw:
+        return {}
+    try:
+        if raw.startswith("{"):
+            exp = json.loads(raw)
+        else:
+            with open(raw) as fh:
+                exp = json.load(fh)
+    except Exception as exc:
+        LOG.warning("%s unreadable, using stock relay timestamps: %s", _EXPERIMENT_ENV, exc)
+        return {}
+    if not isinstance(exp, dict):
+        return {}
+    LOG.info("FLV relay experiment knobs: %s", exp)
+    return exp
+
+
 MAX_GOP_CACHE_BYTES = 4 * 1024 * 1024  # Cap cached current GOP for instant mid-stream channel joins
 MAX_SINK_WRITE_BUFFER = 2 * 1024 * 1024  # Drop a stalled sink before it can backpressure other channels
 _SINK_INITIAL_BACKOFF_SECONDS = 0.5
@@ -1814,6 +1876,10 @@ class FlvStreamRelay:
                 ])
             else:
                 args.extend(["-vaapi_device", transcode.device])
+        self._exp = _load_experiment() if transcode is None else {}
+        if self._exp.get("video_wallclock"):
+            # Arrival-time timestamps follow the camera's real (light-dependent) frame rate.
+            args.extend(["-use_wallclock_as_timestamps", "1"])
         args.extend(["-i", self.rtsp_url, "-map", "0:v:0"])
         if transcode is not None:
             if not transcode.hardware_decode:
@@ -1839,6 +1905,9 @@ class FlvStreamRelay:
             args.extend([
                 "-map", "0:a:0?", "-c:a", "aac", "-ar", str(_FLV_AUDIO_CLOCKRATE), "-ac", "1", "-b:a", "64k",
             ])
+            if getattr(self, "_exp", {}).get("audio_sample_ts"):
+                # Tapo audio timestamps jump like video; rebuild them from the sample count.
+                args.extend(["-af", "asetpts=STARTPTS+N/SR/TB"])
         else:
             args.append("-an")
         args.extend(
@@ -1966,6 +2035,9 @@ class FlvStreamRelay:
             if self._stream_has_audio:
                 self._audio_header_failures = 0
                 self._next_audio_retry_mono = 0.0
+            _exp = getattr(self, "_exp", {})
+            _sync_interval = float(_exp.get("clock_sync_interval", 2.0))
+            _smooth = _VideoTsSmoother() if _exp.get("video_smooth") else None
             ext_head = bytes([*flv_head[:4], (flv_head[4] & 0x05) | 0x02, *flv_head[5:]])
             self.last_error = None
 
@@ -1998,6 +2070,13 @@ class FlvStreamRelay:
                     proc.stdout.readexactly(data_size + 4), timeout=20.0
                 )
                 data = body_and_prev[:-4]
+                if _smooth is not None and tag_type == _FLV_VIDEO and data_size >= 2 and data[1] == 0x01:
+                    ts_ms = _smooth(ts_ms)
+                    tag_hdr = (
+                        tag_hdr[:4]
+                        + bytes([(ts_ms >> 16) & 0xFF, (ts_ms >> 8) & 0xFF, ts_ms & 0xFF, (ts_ms >> 24) & 0xFF])
+                        + tag_hdr[8:]
+                    )
 
                 if tag_type == _FLV_VIDEO:
                     last_video_mono = time.monotonic()
@@ -2160,7 +2239,7 @@ class FlvStreamRelay:
                         )
                         if not ok:
                             continue
-                    elif is_keyframe and now_mono - sink.last_sync_mono >= 2.0:
+                    elif is_keyframe and _sync_interval > 0 and now_mono - sink.last_sync_mono >= _sync_interval:
                         sync_wire = build_clock_sync_tag(ts_ms, wall_ms)
                         if not self._write_to_sink(sink, sync_wire):
                             continue
