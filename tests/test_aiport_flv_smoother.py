@@ -1,6 +1,6 @@
 """Experimental relay timestamp smoother (#369)."""
 
-from keystone.aiport_flv import _load_experiment, _VideoTsSmoother
+from keystone.aiport_flv import _experiment_for, _load_experiment, _VideoTsSmoother
 
 
 def test_bursty_arrivals_become_even_and_monotonic():
@@ -43,3 +43,12 @@ def test_experiment_is_off_unless_set(monkeypatch, tmp_path):
     assert _load_experiment() == {"video_wallclock": True}
     monkeypatch.setenv("KEYSTONE_RELAY_EXPERIMENT", "{not json")
     assert _load_experiment() == {}
+
+
+def test_experiment_can_be_excluded_per_camera(monkeypatch):
+    monkeypatch.setenv(
+        "KEYSTONE_RELAY_EXPERIMENT",
+        '{"video_smooth": true, "exclude_devices": ["aa:bb:cc:dd:ee:ff"]}',
+    )
+    assert _experiment_for("AABBCCDDEEFF") == {}
+    assert _experiment_for("112233445566")["video_smooth"] is True

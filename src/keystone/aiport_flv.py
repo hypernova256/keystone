@@ -623,6 +623,20 @@ def _load_experiment() -> dict:
     return exp
 
 
+def _experiment_for(device_id: str) -> dict:
+    """Knobs for one camera: none for MACs in ``exclude_devices``.
+
+    Re-timing video to arrival time can make Protect reset a camera whose feed
+    stalls often (weak Wi-Fi), so it can be turned off per camera.
+    """
+    exp = _load_experiment()
+    excluded = {str(mac).replace(":", "").upper() for mac in exp.get("exclude_devices", [])}
+    if str(device_id).replace(":", "").upper() in excluded:
+        LOG.info("FLV relay experiment off for %s (exclude_devices)", device_id)
+        return {}
+    return exp
+
+
 MAX_GOP_CACHE_BYTES = 4 * 1024 * 1024  # Cap cached current GOP for instant mid-stream channel joins
 MAX_SINK_WRITE_BUFFER = 2 * 1024 * 1024  # Drop a stalled sink before it can backpressure other channels
 _SINK_INITIAL_BACKOFF_SECONDS = 0.5
@@ -1876,7 +1890,7 @@ class FlvStreamRelay:
                 ])
             else:
                 args.extend(["-vaapi_device", transcode.device])
-        self._exp = _load_experiment() if transcode is None else {}
+        self._exp = _experiment_for(self.device_id) if transcode is None else {}
         if self._exp.get("video_wallclock"):
             # Arrival-time timestamps follow the camera's real (light-dependent) frame rate.
             args.extend(["-use_wallclock_as_timestamps", "1"])
