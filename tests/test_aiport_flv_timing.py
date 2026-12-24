@@ -431,14 +431,59 @@ def test_video_follows_a_lower_real_frame_rate():
     assert abs((out[-1] - out[-41]) / 40 - 105) < 5
 
 
-@pytest.mark.parametrize(
+def _stalled_arrivals(step: float, *, stall_ms: int, burst_ms: int = 0, lost: bool = False) -> list[int]:
+    """Arrival times over 60 s, with everything sent during a stall at 20 s delivered late or lost."""
+    arrivals = []
+    for i in range(int(60_000 / step)):
+        sent = i * step
+        if 20_000 <= sent < 20_000 + stall_ms:
+            if lost:
+                continue
+            sent = 20_000 + stall_ms + (sent - 20_000) / stall_ms * burst_ms
+        elif sent >= 20_000 + stall_ms:
+            sent = max(sent, 20_000 + stall_ms + burst_ms)
+        arrivals.append(round(sent))
+    return arrivals
+
+
+_SMOOTHERS = pytest.mark.parametrize(
     ("smoother", "step"), [(aiport_flv._VideoTsSmoother, 50), (aiport_flv._AudioTsSmoother, _FRAME_MS)],
+    ids=["video", "audio"],
 )
-def test_reanchors_after_an_outage(smoother, step):
+
+
+@_SMOOTHERS
+@pytest.mark.parametrize("burst_ms", [0, 500])
+@pytest.mark.parametrize("stall_ms", [2_000, 4_000, 9_000, 15_000])
+def test_backlog_after_a_stall_fills_the_gap(smoother, step, stall_ms, burst_ms):
+    """Protect drops a connection whose timestamps go backward (#426)."""
     smooth = smoother()
-    for i in range(50):
-        smooth(round(i * step))
-    assert smooth(60_000) == 60_000
+    arrivals = _stalled_arrivals(step, stall_ms=stall_ms, burst_ms=burst_ms)
+    out = [smooth(ts) for ts in arrivals]
+    assert None not in out  # Nothing was lost, so nothing needs dropping.
+    deltas = [b - a for a, b in zip(out, out[1:], strict=False)]
+    assert 0 < min(deltas) and max(deltas) <= step * 1.25 + 1
+    assert max(ts - arrival for ts, arrival in zip(out, arrivals, strict=True)) < 1_000
+    assert abs(out[-1] - arrivals[-1]) < 100
+
+
+@_SMOOTHERS
+def test_jumps_forward_when_the_backlog_never_arrives(smoother, step):
+    smooth = smoother()
+    arrivals = _stalled_arrivals(step, stall_ms=9_000, lost=True)
+    out = [smooth(ts) for ts in arrivals]
+    assert all(b > a for a, b in zip(out, out[1:], strict=False))
+    # Back at arrival time once a second has passed without catching up.
+    assert all(abs(ts - arrival) < 100 for ts, arrival in zip(out, arrivals, strict=True) if arrival > 30_200)
+
+
+def test_audio_drops_a_late_backlog_instead_of_staying_ahead():
+    smooth = aiport_flv._AudioTsSmoother()
+    # Too slow to catch up at first, so the timeline jumps; then the rest lands at once.
+    arrivals = _stalled_arrivals(_FRAME_MS, stall_ms=3_000, burst_ms=3_000)
+    pairs = [(ts, arrival) for arrival in arrivals if (ts := smooth(arrival)) is not None]
+    assert all(b[0] > a[0] for a, b in zip(pairs, pairs[1:], strict=False))
+    assert abs(pairs[-1][0] - pairs[-1][1]) < 100
 
 
 def test_audio_keeps_the_aac_cadence_through_bursty_arrivals():
@@ -568,6 +613,45 @@ async def test_smooth_relay_anchors_protect_on_video_and_keeps_that_anchor(monke
     # Anchored on the interframe: 50 ms of GOP before "now", not the audio tag's -1 s.
     assert _amf_number(syncs[0], b"streamClock") == 10_000
     assert _amf_number(syncs[0], b"wallClock") == 1_000_000 - 50
+
+
+async def test_smooth_relay_does_not_anchor_protect_during_a_backlog(ffmpeg_launches):
+    received = bytearray()
+
+    async def ingest(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        while chunk := await reader.read(65536):
+            received.extend(chunk)
+        writer.close()
+
+    server = await asyncio.start_server(ingest, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    relay = make_relay(
+        destination=f"tcp://127.0.0.1:{port}", stream_name="REC", channel="video1", smooth_timestamps=True,
+    )
+    try:
+        async with asyncio.timeout(5):
+            relay.start()
+            proc = await ffmpeg_launches.get()
+            proc.stdout.feed_data(_FLV_HEADER)
+            proc.tag(_VIDEO, _AVC_SEQUENCE, 0)
+            proc.tag(_VIDEO, _KEYFRAME, 10_000)
+            while "video1" not in relay._sinks or relay._sinks["video1"].writer is None:
+                await asyncio.sleep(0.01)
+            # The camera stalls for 5 s, sends the backlog in one burst, then goes on live.
+            for _ in range(100):
+                proc.tag(_VIDEO, _KEYFRAME, 15_000)
+            for n in range(1, 21):
+                proc.tag(_VIDEO, _KEYFRAME, 15_000 + n * 50)
+            while b"onClockSync" not in received:
+                await asyncio.sleep(0.01)
+    finally:
+        await relay.stop()
+        server.close()
+        await server.wait_closed()
+
+    sync = next(payload for kind, _, payload in _flv_tags(received) if kind == 18 and b"onClockSync" in payload)
+    # Anchoring on a late frame would leave the whole connection's timeline seconds off.
+    assert _amf_number(sync, b"streamClock") >= 14_950
 
 
 @pytest.mark.parametrize(("value", "expected"), [("smooth", "smooth"), ("Camera", "camera")])

@@ -77,8 +77,12 @@ _FLV_AUDIO_CLOCKRATE = 48_000
 _FLV_AUDIO_TICKS_PER_MS = _FLV_AUDIO_CLOCKRATE // _FLV_SCRIPT_CLOCKRATE
 _FLV_CLOCKRATES = {_FLV_VIDEO: _FLV_VIDEO_CLOCKRATE, _FLV_AUDIO: _FLV_AUDIO_CLOCKRATE}
 _AAC_FRAME_SAMPLES = 1024
-# relay_timestamps: smooth re-anchors to arrival time after a gap this long instead of easing back.
-_SMOOTH_REANCHOR_MS = 3000
+# relay_timestamps: smooth treats a longer arrival gap, or falling this far behind, as a stall.
+_SMOOTH_STALL_GAP_MS = 1000
+_SMOOTH_MAX_LAG_MS = 3000
+# While catching up after a stall, each check must find the lag this much smaller, or the rest is lost.
+_SMOOTH_CATCH_UP_CHECK_MS = 1000
+_SMOOTH_CATCH_UP_MIN_MS = 250
 _FLV_AVC_CODEC_TAG = 7
 _STRIPPED_AVC_NAL_TYPES = frozenset({6, 9})  # SEI and AUD
 _FLV_AVC_TAG_REJECTION = f"Tag [{_FLV_AVC_CODEC_TAG}][0][0][0] incompatible with output codec id"
@@ -243,6 +247,45 @@ class _AacSampleClock:
         return target
 
 
+class _StallTracker:
+    """Tell frames that arrive late after a stall from frames that never arrive.
+
+    A camera on a stalled link sends its backlog in one burst. Those frames belong to the gap, so
+    they keep their cadence until the timeline has caught up. Jumping to arrival time on the first
+    one would push the rest of the backlog into the future, and coming back from there means a
+    backward step, which makes Protect drop the connection (#426).
+    """
+
+    def __init__(self, settled_ms: float) -> None:
+        self._settled_ms = settled_ms
+        self._last_arrival: int | None = None
+        self._check: tuple[int, float] | None = None  # (arrival, lag) at the last progress check
+
+    @property
+    def catching_up(self) -> bool:
+        return self._check is not None
+
+    def lost(self, arrival_ms: int, lag: float, interval: float) -> bool:
+        """Track one frame ``lag`` ms behind its arrival; True means jump forward to arrival time."""
+        gap = 0 if self._last_arrival is None else arrival_ms - self._last_arrival
+        self._last_arrival = arrival_ms
+        if self._check is None:
+            if gap <= max(_SMOOTH_STALL_GAP_MS, 3 * interval) and lag <= _SMOOTH_MAX_LAG_MS:
+                return False
+            self._check = (arrival_ms, lag)
+        if lag <= self._settled_ms:
+            self._check = None
+            return False
+        checked_at, checked_lag = self._check
+        if arrival_ms - checked_at < _SMOOTH_CATCH_UP_CHECK_MS:
+            return False
+        if checked_lag - lag >= _SMOOTH_CATCH_UP_MIN_MS:
+            self._check = (arrival_ms, lag)
+            return False
+        self._check = None
+        return True
+
+
 class _VideoTsSmoother:
     """Even out bursty arrival timestamps while following the camera's real frame rate.
 
@@ -255,26 +298,37 @@ class _VideoTsSmoother:
     def __init__(self, window: int = 40, gain: float = 0.05) -> None:
         self._arrivals: deque[int] = deque(maxlen=window + 1)
         self._gain = gain
+        self._interval = 50.0
         self._out: float | None = None
+        self._stall = _StallTracker(settled_ms=0)
+
+    @property
+    def catching_up(self) -> bool:
+        return self._stall.catching_up
 
     def __call__(self, arrival_ms: int) -> int:
-        self._arrivals.append(arrival_ms)
         if self._out is None:
             self._out = float(arrival_ms)
-            return arrival_ms
-        a = self._arrivals
-        interval = (a[-1] - a[0]) / (len(a) - 1) if len(a) >= 10 else 50.0
-        # 20 ms .. 1 s covers 50 fps down to 1 fps (low light or low-rate cameras).
-        interval = min(max(interval, 20.0), 1000.0)
-        predicted = self._out + interval
-        err = arrival_ms - predicted
-        if abs(err) > _SMOOTH_REANCHOR_MS:
-            # A real outage: jump instead of crawling back over many seconds.
+        elif self._stall.lost(arrival_ms, arrival_ms - (self._out + self._interval), self._interval):
             self._out = float(arrival_ms)
+            self._arrivals.clear()
+        elif self._stall.catching_up:
+            # Backlog arrival times say nothing about the frame rate, so keep the last estimate.
+            self._out += self._interval
+            self._arrivals.clear()
+            return int(round(self._out))
         else:
-            limit = interval * 0.25
-            self._out = predicted + min(max(err * self._gain, -limit), limit)
-        return int(round(self._out))
+            a = self._arrivals
+            a.append(arrival_ms)
+            if len(a) >= 10:
+                # 20 ms .. 1 s covers 50 fps down to 1 fps (low light or low-rate cameras).
+                self._interval = min(max((a[-1] - a[0]) / (len(a) - 1), 20.0), 1000.0)
+            predicted = self._out + self._interval
+            limit = self._interval * 0.25
+            self._out = predicted + min(max((arrival_ms - predicted) * self._gain, -limit), limit)
+            return int(round(self._out))
+        self._arrivals.append(arrival_ms)
+        return arrival_ms
 
 
 class _AudioTsSmoother:
@@ -298,12 +352,20 @@ class _AudioTsSmoother:
         self._lows: deque[tuple[int, float]] = deque()  # (frame index, offset), increasing offsets
         self._index = 0  # Frames since the window (re)started.
         self._pending_drops = 0
+        # Bursts leave normal audio up to ~400 ms behind arrival; the window below handles that much.
+        self._stall = _StallTracker(settled_ms=500)
 
     def __call__(self, arrival_ms: int) -> int | None:
         """Return the frame's timestamp, or ``None`` to drop it."""
-        if self._out is None or abs(arrival_ms - (self._out + self._FRAME_MS)) > _SMOOTH_REANCHOR_MS:
+        if self._out is None or self._stall.lost(
+            arrival_ms, arrival_ms - (self._out + self._FRAME_MS), self._FRAME_MS
+        ):
             self._reset(arrival_ms)
             return arrival_ms
+        if self._stall.catching_up:
+            # The backlog's lag isn't clock drift, so keep it out of the window.
+            self._out += self._FRAME_MS
+            return int(round(self._out))
         if self._pending_drops:
             self._pending_drops -= 1
             return None
@@ -331,8 +393,9 @@ class _AudioTsSmoother:
         return int(round(out))
 
     def _reset(self, arrival_ms: int) -> None:
+        # Keep the baseline: if backlog still follows a jump, the window then drops the excess audio
+        # instead of accepting it as the new normal, seconds away from the video.
         self._out = float(arrival_ms)
-        self._baseline = None
         self._pending_drops = 0
         self._restart_window()
 
@@ -2361,9 +2424,10 @@ class FlvStreamRelay:
                     if not sink.initialized:
                         if cached_avc_seq is None or not gop_tags:
                             continue
-                        if smooth and tag_type != _FLV_VIDEO:
+                        if smooth and (tag_type != _FLV_VIDEO or smoothers[_FLV_VIDEO].catching_up):
                             # Without periodic onClockSync the bootstrap anchor stands for the whole
-                            # connection, so take it from the video timeline Protect records against.
+                            # connection, so take it from the video timeline Protect records against,
+                            # and not while that timeline is still behind after a stall.
                             continue
                         ok = self._bootstrap_sink(
                             sink,

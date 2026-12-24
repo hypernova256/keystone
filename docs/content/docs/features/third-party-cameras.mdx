@@ -300,7 +300,7 @@ cameras:
     relay_timestamps: smooth
 ```
 
-In this mode the relay stamps video by arrival time and evens out the bursts while following the camera's real frame rate, which can drop in low light. Audio is stamped on an even AAC sample cadence that stays locked to the same clock, so it can't drift away from the video over a long-running stream. Protect's timeline is anchored once per connection, from the video. The default, `camera`, keeps the camera's own timestamps. The setting applies to the main and sub-stream relays, takes precedence over `aiport.camera_clock` for that camera, and has no effect while the relay re-encodes with VA-API.
+In this mode the relay stamps video by arrival time and evens out the bursts while following the camera's real frame rate, which can drop in low light. Audio is stamped on an even AAC sample cadence that stays locked to the same clock, so it can't drift away from the video over a long-running stream. If the camera's link stalls and then delivers its backlog all at once, those frames fill the gap they belong to. If they never arrive, the timeline moves forward to the current time. Protect's timeline is anchored once per connection, from the video. The default, `camera`, keeps the camera's own timestamps. The setting applies to the main and sub-stream relays, takes precedence over `aiport.camera_clock` for that camera, and has no effect while the relay re-encodes with VA-API.
 
 ## ONVIF sub-stream relay [#substreams]
 
