@@ -16,6 +16,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from itertools import islice
+from statistics import median
 from typing import BinaryIO
 from urllib.parse import parse_qs, urlsplit
 
@@ -83,6 +84,12 @@ _SMOOTH_MAX_LAG_MS = 3000
 # While catching up after a stall, each check must find the lag this much smaller, or the rest is lost.
 _SMOOTH_CATCH_UP_CHECK_MS = 1000
 _SMOOTH_CATCH_UP_MIN_MS = 250
+# A silence this long while catching up restarts that check, a few times until the lag shrinks further.
+_SMOOTH_SILENCE_MS = 500
+_SMOOTH_MAX_SILENCES = 3
+# Correct Protect's clock anchor once it is off by more than this.
+_SMOOTH_ANCHOR_TOLERANCE_MS = 250
+_SMOOTH_CLOCK_WINDOW_SECONDS = 60.0
 _FLV_AVC_CODEC_TAG = 7
 _STRIPPED_AVC_NAL_TYPES = frozenset({6, 9})  # SEI and AUD
 _FLV_AVC_TAG_REJECTION = f"Tag [{_FLV_AVC_CODEC_TAG}][0][0][0] incompatible with output codec id"
@@ -260,6 +267,9 @@ class _StallTracker:
         self._settled_ms = settled_ms
         self._last_arrival: int | None = None
         self._check: tuple[int, float] | None = None  # (arrival, lag) at the last progress check
+        self._low = 0.0  # Smallest lag since the stall.
+        self._silences = 0  # Silences since the lag last reached a new low.
+        self.gaps: deque[int] = deque(maxlen=50)  # Arrival gaps since the last progress check.
 
     @property
     def catching_up(self) -> bool:
@@ -272,7 +282,18 @@ class _StallTracker:
         if self._check is None:
             if gap <= max(_SMOOTH_STALL_GAP_MS, 3 * interval) and lag <= _SMOOTH_MAX_LAG_MS:
                 return False
-            self._check = (arrival_ms, lag)
+            self._start_check(arrival_ms, lag)
+            self._low = lag
+            self._silences = 0
+        else:
+            self.gaps.append(gap)
+            if lag <= self._low - _SMOOTH_CATCH_UP_MIN_MS:
+                self._low = lag
+                self._silences = 0
+            elif gap > max(_SMOOTH_SILENCE_MS, 3 * interval) and self._silences < _SMOOTH_MAX_SILENCES:
+                # The link went quiet again. Judge the frames behind this silence, not the silence.
+                self._silences += 1
+                self._start_check(arrival_ms, lag)
         if lag <= self._settled_ms:
             self._check = None
             return False
@@ -280,10 +301,39 @@ class _StallTracker:
         if arrival_ms - checked_at < _SMOOTH_CATCH_UP_CHECK_MS:
             return False
         if checked_lag - lag >= _SMOOTH_CATCH_UP_MIN_MS:
-            self._check = (arrival_ms, lag)
+            self._start_check(arrival_ms, lag)
             return False
         self._check = None
         return True
+
+    def _start_check(self, arrival_ms: int, lag: float) -> None:
+        self._check = (arrival_ms, lag)
+        self.gaps.clear()
+
+
+class _StreamClock:
+    """Map smoothed stream time to wall time.
+
+    FFmpeg stamps packets with the host clock as they arrive, so wall time minus stream time is
+    constant for one FFmpeg run, plus however long a packet waited before the relay read it (FFmpeg
+    holds the last frame before a stall until the stall ends). The smallest recent difference is
+    that constant, whatever state the smoothed timeline is in.
+    """
+
+    def __init__(self) -> None:
+        self._lows: deque[tuple[float, float]] = deque()  # (monotonic s, difference), increasing differences
+
+    def observe(self, ts_ms: int, wall_ms: float, now_mono: float) -> None:
+        difference = wall_ms - ts_ms
+        while self._lows and self._lows[-1][1] >= difference:
+            self._lows.pop()
+        self._lows.append((now_mono, difference))
+        while now_mono - self._lows[0][0] > _SMOOTH_CLOCK_WINDOW_SECONDS:
+            self._lows.popleft()
+
+    @property
+    def offset_ms(self) -> int | None:
+        return round(self._lows[0][1]) if self._lows else None
 
 
 class _VideoTsSmoother:
@@ -302,16 +352,15 @@ class _VideoTsSmoother:
         self._out: float | None = None
         self._stall = _StallTracker(settled_ms=0)
 
-    @property
-    def catching_up(self) -> bool:
-        return self._stall.catching_up
-
     def __call__(self, arrival_ms: int) -> int:
         if self._out is None:
             self._out = float(arrival_ms)
         elif self._stall.lost(arrival_ms, arrival_ms - (self._out + self._interval), self._interval):
             self._out = float(arrival_ms)
             self._arrivals.clear()
+            # These frames came in real time without catching up, so a slower rate shows in their gaps.
+            # Below ~3 fps the lag builds up before the window has enough arrivals to learn it.
+            self._interval = min(max(self._interval, median(self._stall.gaps)), 1000.0)
         elif self._stall.catching_up:
             # Backlog arrival times say nothing about the frame rate, so keep the last estimate.
             self._out += self._interval
@@ -380,7 +429,8 @@ class _AudioTsSmoother:
         if self._index >= self._WINDOW:
             low = self._lows[0][1]
             if self._baseline is None:
-                self._baseline = low
+                # Further off, the session began with a stall or a burst: audible, and not a normal offset.
+                self._baseline = low if abs(low) <= 250 else 0.0
             frames = int((low - self._baseline) / self._FRAME_MS)
             if frames > 0:
                 out += frames * self._FRAME_MS  # Audio fell behind: leave a gap.
@@ -990,6 +1040,7 @@ class _FlvChannelSink:
     initialized_mono: float = 0.0
     last_write_mono: float = 0.0
     last_sync_mono: float = 0.0
+    anchor_offset_ms: int = 0  # Wall time minus stream time as last sent to Protect.
     bytes_sent: int = 0
     session_bytes_sent: int = 0
     next_connect_mono: float = 0.0
@@ -1977,10 +2028,14 @@ class FlvStreamRelay:
         ts_ms: int,
         now_mono: float,
         last_audio_dts: int | None = None,
+        anchor_offset_ms: int | None = None,
     ) -> bool:
         bootstrap_ts = gop_tags[0][0] if gop_tags else ts_ms
-        wall_ms = int(time.time() * 1000) + self._clock_offset_ms()
-        bootstrap_wall_ms = max(0, wall_ms - max(0, ts_ms - bootstrap_ts))
+        if anchor_offset_ms is None:
+            wall_ms = int(time.time() * 1000) + self._clock_offset_ms()
+            bootstrap_wall_ms = max(0, wall_ms - max(0, ts_ms - bootstrap_ts))
+        else:
+            bootstrap_wall_ms = max(0, bootstrap_ts + anchor_offset_ms)
 
         meta_data = (
             _rewrite_metadata_stream_name(cached_metadata, sink.stream_name)
@@ -2020,6 +2075,7 @@ class FlvStreamRelay:
         sink.initialized_mono = now_mono
         sink.last_write_mono = now_mono
         sink.last_sync_mono = now_mono
+        sink.anchor_offset_ms = bootstrap_wall_ms - bootstrap_ts
         host, port, encrypted = parse_flv_destination(sink.destination)
         LOG.info(
             "FLV relay active for %s [%s] -> %s:%d (streamName=%s, encrypted=%s)",
@@ -2219,6 +2275,8 @@ class FlvStreamRelay:
             audio_clock = _AacSampleClock()
             smooth = self._smoothing
             smoothers = {_FLV_VIDEO: _VideoTsSmoother(), _FLV_AUDIO: _AudioTsSmoother()} if smooth else {}
+            stream_clock = _StreamClock()
+            last_arrival_ms = 0
             sequence_dims: tuple[int, int] | None = None
             avc_nal_length_size = 4
             logged_nal_strip = False
@@ -2258,6 +2316,12 @@ class FlvStreamRelay:
                 data = body_and_prev[:-4]
                 # Re-time media frames only; sequence headers keep FFmpeg's stamp.
                 if (smoother := smoothers.get(tag_type)) and data_size >= 2 and data[1] == 0x01:
+                    if last_arrival_ms - ts_ms > 1 << 30:
+                        # FFmpeg writes 31-bit timestamps (24.9 days). The smoothers never go back, so start over.
+                        raise RuntimeError("FFmpeg's FLV timestamps wrapped around")
+                    last_arrival_ms = ts_ms
+                    if tag_type == _FLV_VIDEO:
+                        stream_clock.observe(ts_ms, time.time() * 1000, time.monotonic())
                     smoothed = smoother(ts_ms)
                     if smoothed is None:
                         continue  # The audio smoother drops a frame to catch up.
@@ -2415,6 +2479,9 @@ class FlvStreamRelay:
                 )
 
                 any_active = False
+                anchor_offset_ms = None
+                if smooth and stream_clock.offset_ms is not None:
+                    anchor_offset_ms = stream_clock.offset_ms + self._clock_offset_ms()
                 for sink in list(self._sinks.values()):
                     if sink.closed:
                         continue
@@ -2423,11 +2490,6 @@ class FlvStreamRelay:
                         continue
                     if not sink.initialized:
                         if cached_avc_seq is None or not gop_tags:
-                            continue
-                        if smooth and (tag_type != _FLV_VIDEO or smoothers[_FLV_VIDEO].catching_up):
-                            # Without periodic onClockSync the bootstrap anchor stands for the whole
-                            # connection, so take it from the video timeline Protect records against,
-                            # and not while that timeline is still behind after a stall.
                             continue
                         ok = self._bootstrap_sink(
                             sink,
@@ -2439,11 +2501,19 @@ class FlvStreamRelay:
                             ts_ms=ts_ms,
                             now_mono=now_mono,
                             last_audio_dts=audio_clock.last_dts,
+                            anchor_offset_ms=anchor_offset_ms,
                         )
                         if not ok:
                             continue
-                    # Smoothed timestamps already track arrival time, so they keep only the bootstrap anchor.
-                    elif not smooth and is_keyframe and now_mono - sink.last_sync_mono >= 2.0:
+                    elif anchor_offset_ms is not None:
+                        # Smoothed timestamps already track arrival time, so Protect keeps one anchor until it is
+                        # wrong: the first packets waited while FFmpeg probed, or the console's clock offset changed.
+                        if is_keyframe and abs(anchor_offset_ms - sink.anchor_offset_ms) > _SMOOTH_ANCHOR_TOLERANCE_MS:
+                            if not self._write_to_sink(sink, build_clock_sync_tag(ts_ms, ts_ms + anchor_offset_ms)):
+                                continue
+                            sink.last_sync_mono = now_mono
+                            sink.anchor_offset_ms = anchor_offset_ms
+                    elif is_keyframe and now_mono - sink.last_sync_mono >= 2.0:
                         sync_wire = build_clock_sync_tag(ts_ms, wall_ms)
                         if not self._write_to_sink(sink, sync_wire):
                             continue
