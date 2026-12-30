@@ -4088,8 +4088,8 @@ class WorkerService:
     async def _run_speech_to_text(self, job: _QueuedJob) -> None:
         """Protect speechToText: fetch audio-only MP4 export, transcribe, POST JSON segments.
 
-        Returns ``stt: []`` for an excluded camera, a clip without audio or speech, or a
-        transcription failure so Protect can finish the event's AI task.
+        Returns ``stt: []`` for an excluded camera, a clip without audio or speech, or a failed
+        download or transcription so Protect can finish the event's AI task.
         """
         started = time.monotonic()
         body = job.payload
@@ -4113,12 +4113,12 @@ class WorkerService:
         # reqUrl already asks for format=mp4&skipVideo=true; keep every query param (only a
         # legacy format=ubv is rewritten).
         media_url = rewrite_export_to_mp4(self._resolve_controller_url(str(body["reqUrl"])))
-        media, headers = await self._fetch_media(media_url)
 
         error: Exception | None = None
         segments: list[dict[str, Any]] = []
         audio_seconds = 0.0
         try:
+            media, headers = await self._fetch_media(media_url)
             audio = await extract_audio(
                 self.config.ffmpeg_path,
                 media,

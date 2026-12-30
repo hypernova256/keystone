@@ -1390,6 +1390,16 @@ async def test_worker_speech_to_text_no_audio_and_failure_still_answer(tmp_path)
         assert protect.callbacks == [{"camera": "cam-1", "event": "evt-err", "stt": []}]
     assert worker2.status()["sttFailed"] == 1 and worker2.status()["failed"] == 1
 
+    # Export never becomes available -> retries, then closes out the task the same way
+    fake3 = _FakeTranscriber([SttSegment(0, 100, "should not be used")])
+    worker3 = _worker(cfg, fake3)
+    async with _MockProtectMedia(b"", fail_first=99) as protect:
+        await _run_one_job(worker3, protect.stt_body("evt-gone"))
+        assert len(protect.export_queries) == 3
+        assert protect.callbacks == [{"camera": "cam-1", "event": "evt-gone", "stt": []}]
+    assert fake3.calls == []
+    assert worker3.status()["sttFailed"] == 1 and worker3.status()["failed"] == 1
+
 
 # ---------------------------------------------------------------------------------------------
 # Synthetic end-to-end loopback: mock Protect adopts Keystone and dispatches speechToText
