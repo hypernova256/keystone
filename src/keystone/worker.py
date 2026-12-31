@@ -339,6 +339,12 @@ class MediaTooLargeError(RuntimeError):
         super().__init__(f"Protect media response exceeds {limit} bytes (controller.media_max_bytes)")
 
 
+class JsonCallbackError(RuntimeError):
+    def __init__(self, status: int, text: str) -> None:
+        super().__init__(f"JSON callback HTTP {status}: {text}")
+        self.status = status
+
+
 async def _read_media_body(resp: aiohttp.ClientResponse, limit: int) -> bytes:
     declared = resp.content_length
     if declared is not None and declared > limit:
@@ -1316,6 +1322,15 @@ def _job_camera_event(payload: dict[str, Any]) -> tuple[str, str]:
 def _format_exc(exc: Exception) -> str:
     msg = str(exc).strip()
     return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+
+def _stt_error_summary(exc: Exception) -> str:
+    """Identify both failures without copying URLs or response bodies into the job warning."""
+    if isinstance(exc, MediaFetchError):
+        return f"Protect media GET HTTP {exc.status}"
+    if isinstance(exc, JsonCallbackError):
+        return f"HTTP {exc.status}"
+    return type(exc).__name__
 
 
 def face_search_regions(
@@ -3912,7 +3927,7 @@ class WorkerService:
                             resp.headers.get("Content-Type"),
                             text,
                         )
-                    err = RuntimeError(f"JSON callback HTTP {resp.status}: {text}")
+                    err = JsonCallbackError(resp.status, text)
                     if resp.status < 500 and resp.status != 429:
                         raise err
                     last_err = err
@@ -4142,7 +4157,16 @@ class WorkerService:
             error = exc
             segments = []
 
-        await self._post_json_callback(job.res_url, build_stt_payload(camera_id, event_id, segments))
+        payload = build_stt_payload(camera_id, event_id, segments)
+        try:
+            await self._post_json_callback(job.res_url, payload)
+        except Exception as callback_error:
+            if error is None:
+                raise
+            raise RuntimeError(
+                f"speech-to-text failed ({_stt_error_summary(error)}), "
+                f"empty transcript callback failed ({_stt_error_summary(callback_error)})"
+            ) from callback_error
         elapsed_ms = int((time.monotonic() - started) * 1000)
         if error is not None:
             raise RuntimeError(f"speech-to-text failed, posted empty transcript: {_format_exc(error)}")

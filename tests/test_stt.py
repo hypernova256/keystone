@@ -1263,9 +1263,13 @@ async def test_sha256_mismatch_rejects_download(tmp_path):
 class _MockProtectMedia:
     """Plain-HTTP stand-in for Protect's :7444 video export + speech-to-text callback."""
 
-    def __init__(self, media: bytes, fail_first: int = 0) -> None:
+    def __init__(
+        self, media: bytes, fail_first: int = 0, *, export_status: int = 200, callback_status: int = 200
+    ) -> None:
         self.media = media
         self.fail_first = fail_first
+        self.export_status = export_status
+        self.callback_status = callback_status
         self.export_queries: list[dict[str, str]] = []
         self.callbacks: list[dict] = []
         self.callback_event = asyncio.Event()
@@ -1276,7 +1280,7 @@ class _MockProtectMedia:
         self.export_queries.append(dict(request.query))
         if len(self.export_queries) <= self.fail_first:
             return web.Response(status=404, text="clip not flushed yet")
-        return web.Response(body=self.media, content_type="video/mp4")
+        return web.Response(status=self.export_status, body=self.media, content_type="video/mp4")
 
     async def callback(self, request: web.Request) -> web.Response:
         # Protect 7.3.74 checks Content-Type === "application/json" strictly
@@ -1287,6 +1291,8 @@ class _MockProtectMedia:
             return web.json_response({"error": "zod validation failed"}, status=400)
         self.callbacks.append(body)
         self.callback_event.set()
+        if self.callback_status != 200:
+            return web.Response(status=self.callback_status, text="private callback detail")
         return web.json_response({"success": True})
 
     async def __aenter__(self) -> _MockProtectMedia:
@@ -1399,6 +1405,25 @@ async def test_worker_speech_to_text_no_audio_and_failure_still_answer(tmp_path)
         assert protect.callbacks == [{"camera": "cam-1", "event": "evt-gone", "stt": []}]
     assert fake3.calls == []
     assert worker3.status()["sttFailed"] == 1 and worker3.status()["failed"] == 1
+
+
+async def test_worker_speech_to_text_logs_download_and_callback_failures(tmp_path, caplog):
+    fake = _FakeTranscriber()
+    worker = _worker(_stt_config(tmp_path), fake)
+    async with _MockProtectMedia(b"", export_status=403, callback_status=400) as protect:
+        body = protect.stt_body("evt-denied")
+        body["reqUrl"] += "&token=private-query"
+        await _run_one_job(worker, body)
+        assert len(protect.export_queries) == 1
+        assert protect.callbacks == [{"camera": "cam-1", "event": "evt-denied", "stt": []}]
+    assert fake.calls == []
+    status = worker.status()
+    assert status["sttFailed"] == status["failed"] == 1
+    assert status["sttCompleted"] == status["completed"] == 0
+    [failure] = [msg for msg in caplog.messages if "Job speechToText failed" in msg]
+    assert "HTTP 403" in failure and "HTTP 400" in failure
+    assert "private-query" not in caplog.text
+    assert "private callback detail" not in caplog.text
 
 
 # ---------------------------------------------------------------------------------------------
