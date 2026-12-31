@@ -340,8 +340,8 @@ class MediaTooLargeError(RuntimeError):
 
 
 class JsonCallbackError(RuntimeError):
-    def __init__(self, status: int, text: str) -> None:
-        super().__init__(f"JSON callback HTTP {status}: {text}")
+    def __init__(self, status: int) -> None:
+        super().__init__(f"JSON callback HTTP {status}")
         self.status = status
 
 
@@ -516,6 +516,7 @@ class _QueuedJob:
     camera_skipped: bool = field(default=False, compare=False)
     active_phase: tuple[str, float] | None = field(default=None, compare=False)
     frame_write: asyncio.Task[None] | None = field(default=None, compare=False)
+    failure_context: str | None = field(default=None, compare=False)
 
     def set_phase(self, phase: str | None) -> float:
         now = time.monotonic()
@@ -1324,8 +1325,8 @@ def _format_exc(exc: Exception) -> str:
     return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
 
 
-def _stt_error_summary(exc: Exception) -> str:
-    """Identify both failures without copying URLs or response bodies into the job warning."""
+def _safe_error_summary(exc: Exception) -> str:
+    """Identify the failure without copying URLs or response bodies into logs."""
     if isinstance(exc, MediaFetchError):
         return f"Protect media GET HTTP {exc.status}"
     if isinstance(exc, JsonCallbackError):
@@ -3480,7 +3481,10 @@ class WorkerService:
                 if category == "stt":
                     self.stt_failed += 1
                 cam_id, evt_id = _job_camera_event(job.payload)
-                error = _format_exc(exc)
+                if job.failure_context:
+                    error = f"{job.failure_context} ({_safe_error_summary(exc)})"
+                else:
+                    error = _format_exc(exc)
                 self._record_job_failure(job.operation, cam_id, error)
                 if job.timings:
                     now = time.monotonic()
@@ -3914,27 +3918,19 @@ class WorkerService:
                 ) as resp:
                     if 200 <= resp.status < 300:
                         return
-                    text = (await resp.text())[:200]
-                    if LOG.isEnabledFor(logging.DEBUG):
-                        LOG.debug(
-                            "JSON callback HTTP %d %s (path=%s bytes=%d keys=%s "
-                            "resp_ct=%r body=%r)",
-                            resp.status,
-                            resp.reason,
-                            urlsplit(url).path,
-                            len(body),
-                            sorted(payload),
-                            resp.headers.get("Content-Type"),
-                            text,
-                        )
-                    err = JsonCallbackError(resp.status, text)
+                    await resp.text()  # Consume the error response without logging its contents.
+                    LOG.debug("JSON callback HTTP %d", resp.status)
+                    err = JsonCallbackError(resp.status)
                     if resp.status < 500 and resp.status != 429:
                         raise err
                     last_err = err
             except (aiohttp.ClientError, TimeoutError) as exc:
                 last_err = exc
             if attempt < len(retry_delays):
-                LOG.warning("Transient JSON callback failure (attempt %d/%d): %s", attempt, len(retry_delays), last_err)
+                LOG.warning(
+                    "Transient JSON callback failure (attempt %d/%d): %s",
+                    attempt, len(retry_delays), _safe_error_summary(last_err),
+                )
         assert last_err is not None
         raise last_err
 
@@ -4158,17 +4154,15 @@ class WorkerService:
             segments = []
 
         payload = build_stt_payload(camera_id, event_id, segments)
-        try:
-            await self._post_json_callback(job.res_url, payload)
-        except Exception as callback_error:
-            if error is None:
-                raise
-            raise RuntimeError(
-                f"speech-to-text failed ({_stt_error_summary(error)}), "
-                f"empty transcript callback failed ({_stt_error_summary(callback_error)})"
-            ) from callback_error
+        if error is not None:
+            # Only the outer job timeout can distinguish a deadline from shutdown cancellation.
+            job.failure_context = (
+                f"speech-to-text failed ({_safe_error_summary(error)}), empty transcript callback failed"
+            )
+        await self._post_json_callback(job.res_url, payload)
         elapsed_ms = int((time.monotonic() - started) * 1000)
         if error is not None:
+            job.failure_context = None
             raise RuntimeError(f"speech-to-text failed, posted empty transcript: {_format_exc(error)}")
         self.stt_completed += 1
         self.stt_segments += len(segments)

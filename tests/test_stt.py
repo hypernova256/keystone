@@ -1407,23 +1407,90 @@ async def test_worker_speech_to_text_no_audio_and_failure_still_answer(tmp_path)
     assert worker3.status()["sttFailed"] == 1 and worker3.status()["failed"] == 1
 
 
-async def test_worker_speech_to_text_logs_download_and_callback_failures(tmp_path, caplog):
+@pytest.mark.parametrize(
+    "export, callback, gets, posts", [(403, 400, 1, 1), (403, 429, 1, 3), (503, 503, 3, 3)]
+)
+async def test_worker_speech_to_text_logs_download_and_callback_failures(
+    tmp_path, caplog, export, callback, gets, posts
+):
     fake = _FakeTranscriber()
     worker = _worker(_stt_config(tmp_path), fake)
-    async with _MockProtectMedia(b"", export_status=403, callback_status=400) as protect:
+    async with _MockProtectMedia(b"", export_status=export, callback_status=callback) as protect:
         body = protect.stt_body("evt-denied")
         body["reqUrl"] += "&token=private-query"
-        await _run_one_job(worker, body)
-        assert len(protect.export_queries) == 1
-        assert protect.callbacks == [{"camera": "cam-1", "event": "evt-denied", "stt": []}]
+        body["resUrl"] += "?token=private-reply"
+        with caplog.at_level(logging.DEBUG, logger="keystone.worker"):
+            await _run_one_job(worker, body)
+        assert len(protect.export_queries) == gets
+        assert protect.callbacks == [{"camera": "cam-1", "event": "evt-denied", "stt": []}] * posts
     assert fake.calls == []
     status = worker.status()
     assert status["sttFailed"] == status["failed"] == 1
     assert status["sttCompleted"] == status["completed"] == 0
     [failure] = [msg for msg in caplog.messages if "Job speechToText failed" in msg]
-    assert "HTTP 403" in failure and "HTTP 400" in failure
-    assert "private-query" not in caplog.text
-    assert "private callback detail" not in caplog.text
+    assert f"GET HTTP {export}" in failure and f"callback failed (HTTP {callback})" in failure
+    retries = [msg for msg in caplog.messages if "Transient JSON callback" in msg]
+    assert len(retries) == posts - 1
+    assert all(f"HTTP {callback}" in msg for msg in retries)
+    assert "private" not in caplog.text
+    assert "http://" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "stage, cancel", [("export", True), ("callback", True), ("callback", False)]
+)
+async def test_worker_speech_to_text_interrupted_request(tmp_path, caplog, monkeypatch, stage, cancel):
+    fake = _FakeTranscriber()
+    worker = _worker(_stt_config(tmp_path), fake)
+    protect = _MockProtectMedia(b"", export_status=403)
+    handle = getattr(protect, stage)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stall(request):
+        response = await handle(request)
+        entered.set()
+        await release.wait()
+        return response
+
+    monkeypatch.setattr(protect, stage, stall)
+    async with protect, aiohttp.ClientSession() as worker._session:
+        body = protect.stt_body("evt-stalled")
+        body["reqUrl"] += "&token=private-query"
+        await worker.submit({"command": "speechToText", "payload": body})
+        task = asyncio.create_task(worker._worker_loop())
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            if cancel:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 5)
+            else:
+                # Advance only after the POST arrives, keeping real timeouts on the test waits.
+                loop = asyncio.get_running_loop()
+                now = loop.time
+                monkeypatch.setattr(loop, "time", lambda: now() + 121)
+            await asyncio.wait_for(worker._queue.join(), 5)
+            if not cancel:
+                assert not task.done()
+        finally:
+            release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    assert fake.calls == []
+    assert len(protect.export_queries) == 1
+    expected = [{"camera": "cam-1", "event": "evt-stalled", "stt": []}]
+    assert protect.callbacks == (expected if stage == "callback" else [])
+    status = worker.status()
+    assert status["active"] == status["stt"] == status["completed"] == 0
+    assert status["failed"] == status["sttFailed"] == (0 if cancel else 1)
+    if cancel:
+        assert "Job speechToText failed" not in caplog.text
+    else:
+        [failure] = [msg for msg in caplog.messages if "Job speechToText failed" in msg]
+        assert "HTTP 403" in failure and "empty transcript callback" in failure
+        assert "TimeoutError" in failure and "private" not in caplog.text
 
 
 # ---------------------------------------------------------------------------------------------
